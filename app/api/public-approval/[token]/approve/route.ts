@@ -2,6 +2,14 @@ import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { resend } from '@/lib/resend'
 
+function escapeHtml(str: string) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ token: string }> }
@@ -37,6 +45,7 @@ export async function POST(
       status: 'approved',
       approver_name: approver_name.trim(),
       approved_at: new Date().toISOString(),
+      responded_at: new Date().toISOString(),
     })
     .eq('token', token)
 
@@ -71,9 +80,9 @@ export async function POST(
             html: `
               <div style="font-family:-apple-system,sans-serif;max-width:520px;margin:0 auto">
                 <h2 style="color:#27500a">Email approved</h2>
-                <p><strong>${approver_name.trim()}</strong> approved the following campaign for <strong>${client.name}</strong>:</p>
+                <p><strong>${escapeHtml(approver_name.trim())}</strong> approved the following campaign for <strong>${escapeHtml(client.name)}</strong>:</p>
                 <p style="background:#f7f7f5;padding:12px 16px;border-radius:8px;font-size:14px">
-                  "${campaign.subject || '(no subject)'}"
+                  "${escapeHtml(campaign.subject || '(no subject)')}"
                 </p>
                 <p>You can now proceed with the send.</p>
                 <a href="${process.env.NEXT_PUBLIC_APP_URL}/dashboard/report/${campaign.id}"

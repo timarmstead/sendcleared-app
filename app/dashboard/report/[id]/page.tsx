@@ -34,6 +34,28 @@ type ClientData = {
   inbox_address: string
 }
 
+type ApprovalRecord = {
+  id: string
+  status: string
+  approver_name: string | null
+  approved_at: string | null
+  responded_at: string | null
+  changes_requested: string | null
+  created_at: string
+  expires_at: string
+}
+
+function formatWhen(iso: string | null | undefined) {
+  if (!iso) return null
+  return new Date(iso).toLocaleString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
 // Generic HTML-entity decode (named + numeric + hex), using the browser's own
 // parser rather than a hand-maintained regex list. Handles things like
 // &#847; (an invisible combining character some ESPs use to pad preview
@@ -50,6 +72,7 @@ export default function ReportPage() {
   const [campaign, setCampaign] = useState<Campaign | null>(null)
   const [client, setClient] = useState<ClientData | null>(null)
   const [report, setReport] = useState<Report | null>(null)
+  const [approvals, setApprovals] = useState<ApprovalRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [approvalLink, setApprovalLink] = useState<string | null>(null)
   const [generatingLink, setGeneratingLink] = useState(false)
@@ -97,6 +120,16 @@ export default function ReportPage() {
       .single()
 
     if (reportData) setReport(reportData)
+
+    // Full approval history for this test (newest first) — every link that was
+    // generated, and what the client did with it.
+    const { data: approvalData } = await supabase
+      .from('approvals')
+      .select('id, status, approver_name, approved_at, responded_at, changes_requested, created_at, expires_at')
+      .eq('campaign_id', campaignId)
+      .order('created_at', { ascending: false })
+
+    if (approvalData) setApprovals(approvalData)
 
     setLoading(false)
   }
@@ -422,6 +455,55 @@ export default function ReportPage() {
                     </div>
                   ))}
                 </div>
+
+                {approvals.length > 0 && (
+                  <div style={{ background: '#fff', borderRadius: '12px', border: '1px solid rgba(0,0,0,0.09)', padding: '1.1rem', marginBottom: '1rem' }}>
+                    <p style={{ fontSize: '13px', fontWeight: 700, marginBottom: '.9rem', color: '#0f1117' }}>Approval history</p>
+                    {approvals.map((a, i) => {
+                      const isExpired = a.status === 'pending' && new Date(a.expires_at) < new Date()
+                      let title = ''
+                      let when: string | null = null
+                      let color = '#0c3d6e'
+
+                      if (a.status === 'approved') {
+                        title = `✓ Approved${a.approver_name ? ` by ${a.approver_name}` : ''}`
+                        when = formatWhen(a.approved_at || a.responded_at)
+                        color = '#27500a'
+                      } else if (a.status === 'changes_requested') {
+                        title = `↩ Changes requested${a.approver_name ? ` by ${a.approver_name}` : ''}`
+                        when = formatWhen(a.responded_at)
+                        color = '#5c3308'
+                      } else if (isExpired) {
+                        title = 'Approval link expired'
+                        when = formatWhen(a.expires_at)
+                        color = '#5a5a56'
+                      } else {
+                        title = 'Approval link sent — awaiting response'
+                        when = formatWhen(a.created_at)
+                      }
+
+                      return (
+                        <div key={a.id} style={{
+                          padding: '8px 0',
+                          borderBottom: i < approvals.length - 1 ? '0.5px solid rgba(0,0,0,0.07)' : 'none',
+                        }}>
+                          <p style={{ fontSize: '13px', fontWeight: 600, color }}>{title}</p>
+                          <p style={{ fontSize: '11px', color: '#9a9891', marginTop: '2px' }}>
+                            {when || 'Date not recorded'}
+                          </p>
+                          {a.status === 'changes_requested' && a.changes_requested && (
+                            <p style={{
+                              fontSize: '12px', color: '#5c3308', background: '#faeeda',
+                              borderRadius: '6px', padding: '8px 10px', marginTop: '6px', lineHeight: 1.5,
+                            }}>
+                              "{a.changes_requested}"
+                            </p>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
 
                 <div style={{ background: '#fff', borderRadius: '12px', border: '1px solid rgba(0,0,0,0.09)', padding: '1.1rem', marginBottom: '1rem' }}>
                   <p style={{ fontSize: '13px', fontWeight: 700, marginBottom: '.9rem', color: '#0f1117' }}>Made changes?</p>

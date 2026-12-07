@@ -76,22 +76,35 @@ export default function ClientDetail() {
       return
     }
 
-    const { data: clientData } = await supabase
-      .from('clients')
-      .select('*')
-      .eq('id', clientId)
-      .single()
+    // The three independent queries run in parallel. The campaigns queries
+    // select only the columns this page shows — never html_body / raw_email,
+    // which are large and only needed on the report page.
+    const [clientRes, campaignRes, archivedRes] = await Promise.all([
+      supabase
+        .from('clients')
+        .select('*')
+        .eq('id', clientId)
+        .single(),
+      // archived_at IS NULL — archived test sends are hidden from this list
+      // but never deleted, so they can be restored later if needed.
+      supabase
+        .from('campaigns')
+        .select('id, subject, from_address, received_at')
+        .eq('client_id', clientId)
+        .is('archived_at', null)
+        .order('received_at', { ascending: false }),
+      supabase
+        .from('campaigns')
+        .select('id, subject, received_at, archived_at')
+        .eq('client_id', clientId)
+        .not('archived_at', 'is', null)
+        .order('archived_at', { ascending: false }),
+    ])
+
+    const clientData = clientRes.data
+    const campaignData = campaignRes.data
 
     if (clientData) setClient(clientData)
-
-    // archived_at IS NULL — archived test sends are hidden from this list
-    // but never deleted, so they can be restored later if needed.
-    const { data: campaignData } = await supabase
-      .from('campaigns')
-      .select('*')
-      .eq('client_id', clientId)
-      .is('archived_at', null)
-      .order('received_at', { ascending: false })
 
     if (campaignData) {
       setCampaigns(campaignData)
@@ -128,14 +141,7 @@ export default function ClientDetail() {
 
     // Archived tests — hidden from the main list, but can be restored or
     // (if they never had an approval decision) permanently deleted.
-    const { data: archivedData } = await supabase
-      .from('campaigns')
-      .select('id, subject, received_at, archived_at')
-      .eq('client_id', clientId)
-      .not('archived_at', 'is', null)
-      .order('archived_at', { ascending: false })
-
-    setArchivedCampaigns((archivedData as ArchivedCampaign[]) || [])
+    setArchivedCampaigns((archivedRes.data as ArchivedCampaign[]) || [])
 
     setLoading(false)
   }

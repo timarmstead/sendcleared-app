@@ -36,28 +36,33 @@ export default function Dashboard() {
       return
     }
 
-    const { data: prefData } = await supabase
-      .from('user_preferences')
-      .select('guide_hidden')
-      .eq('user_id', user.id)
-      .maybeSingle()
+    // Preferences and clients are independent, so fetch them in parallel
+    // instead of one after the other.
+    const [prefRes, clientsRes] = await Promise.all([
+      supabase
+        .from('user_preferences')
+        .select('guide_hidden')
+        .eq('user_id', user.id)
+        .maybeSingle(),
+      supabase
+        .from('clients')
+        .select('*')
+        .is('archived_at', null)
+        .order('created_at', { ascending: false }),
+    ])
 
-    if (prefData) setGuideHidden(prefData.guide_hidden)
+    if (prefRes.data) setGuideHidden(prefRes.data.guide_hidden)
 
-    // Fire-and-forget — safe to call every load, the route itself checks
-    // whether the welcome email has already been sent and no-ops if so
-    fetch('/api/welcome-email', { method: 'POST' }).catch(() => {})
-
-    const { data, error } = await supabase
-      .from('clients')
-      .select('*')
-      .is('archived_at', null)
-      .order('created_at', { ascending: false })
-
-    if (!error && data) {
-      setClients(data)
+    if (!clientsRes.error && clientsRes.data) {
+      setClients(clientsRes.data)
     }
     setLoading(false)
+
+    // Fire-and-forget, started only AFTER the page has rendered so it never
+    // competes with the data the user is waiting for. Safe to call every
+    // load — the route itself checks whether the welcome email has already
+    // been sent and no-ops if so.
+    fetch('/api/welcome-email', { method: 'POST' }).catch(() => {})
   }
 
   async function toggleGuide() {

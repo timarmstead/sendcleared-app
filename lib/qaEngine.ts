@@ -1,4 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk'
+import { lookup as dnsLookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY!,
@@ -108,7 +110,17 @@ function scoreFromIssues(issues: Issue[]): number {
   return Math.max(0, Math.min(100, 100 - penalty))
 }
 
-function decodeQP(str: string): string {
+// Only decode text that really is quoted-printable. Inbound email normally
+// arrives already decoded, and running the decoder over decoded text corrupts
+// any URL containing '=' followed by two hex-looking characters — e.g.
+// '?variant=abc' became '?variant«c' — which would also send the live
+// link checker to the wrong address.
+function looksQuotedPrintable(str: string): boolean {
+  return /=\r?\n|=3D|(?:=[0-9A-F]{2}){2,}/.test(str)
+}
+
+export function decodeQP(str: string): string {
+  if (!looksQuotedPrintable(str)) return str
   return str
     .replace(/=\r?\n/g, '')
     .replace(/=([0-9A-Fa-f]{2})/g, (_, hex) =>
@@ -184,7 +196,7 @@ function decodeHtmlEntities(str: string): string {
 // summary count AND the "View all CTAs and links" dropdown are derived from this
 // exact same list, so they can never disagree again — previously they used two
 // separate regex passes that caught slightly different things.
-function extractCtasFromHtml(html: string): { label: string; url: string }[] {
+export function extractCtasFromHtml(html: string): { label: string; url: string }[] {
   const stripped = stripHiddenDivs(html)
   const matches = [...stripped.matchAll(/<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)]
 
@@ -226,51 +238,600 @@ function extractCtasFromHtml(html: string): { label: string; url: string }[] {
   return results
 }
 
-async function resolveDestinationUrl(url: string, timeoutMs = 5000): Promise<{ resolved: string; failed: boolean }> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
+// ---------------------------------------------------------------------------
+// LINK CHECKING
+//
+// Three independent checks, all reported under "Links & tracking":
+//   1. Placeholder detection (offline) — looks at the HTML hrefs, at every
+//      redirect destination, and at the URLs in the plain-text part. In ESP
+//      test sends the HTML links are usually tracking links, so a placeholder
+//      such as /ELFBAR-URL is only visible after the redirect or in the
+//      plain-text version. Checking the href alone would miss it.
+//   2. Live HTTP status — every link is fetched and its final status recorded.
+//   3. Redirect-to-homepage — a deep link that lands on the site root is how
+//      many sites answer a dead URL with a 200 instead of a 404.
+//
+// Anything we could not confirm (site blocks bots, timeout, no DNS answer) is
+// reported as 'info', never as a failure — a guess must not fail an email.
+// ---------------------------------------------------------------------------
+const LINK_CHECK_TIMEOUT_MS = 5000 // per link
+const LINK_CHECK_DEADLINE_MS = 9000 // whole link-check stage
+const LINK_CHECK_CONCURRENCY = 8
+const LINK_CHECK_MAX = 80
+const MAX_REDIRECT_HOPS = 6
+const PLAIN_TEXT_LABEL = 'Plain-text link'
+const RESOLVER_HEALTH_HOST = 'sendcleared.com'
 
+// ESP preview sends substitute their own placeholder for the unsubscribe /
+// preferences link (e.g. Klaviyo: manage.kmail-lists.com/subscriptions/placeholder).
+// That is expected on a test send, so these are never checked or flagged.
+const PREVIEW_PLACEHOLDER_HOSTS = ['manage.kmail-lists.com']
+
+export interface LinkCheckDeps {
+  fetch: typeof fetch
+  lookup: (hostname: string) => Promise<{ address: string }[]>
+}
+
+const defaultLinkDeps: LinkCheckDeps = {
+  fetch: (input, init) => fetch(input, init),
+  lookup: hostname => dnsLookup(hostname, { all: true }),
+}
+
+function hostOf(url: string): string {
   try {
-    const response = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; SendClearedBot/1.0; +https://sendcleared.com)',
-      },
-    })
-    clearTimeout(timeout)
-    response.body?.cancel().catch(() => {})
-    return { resolved: response.url || url, failed: false }
+    return new URL(url).hostname.toLowerCase()
   } catch {
-    clearTimeout(timeout)
-    return { resolved: url, failed: true }
+    return ''
   }
 }
 
-async function resolveAllCtas(
-  ctas: { label: string; url: string }[]
-): Promise<{ label: string; url: string; trackingUrl?: string; unresolved?: boolean }[]> {
-  const results = await Promise.allSettled(
-    ctas.map(async cta => {
-      const isTracked = ESP_TRACKING_DOMAINS.some(domain => cta.url.includes(domain))
-      if (!isTracked) {
-        return { label: cta.label, url: cta.url }
+function hostMatches(host: string, domain: string): boolean {
+  return host === domain || host.endsWith('.' + domain)
+}
+
+function isEspTrackingUrl(url: string): boolean {
+  const host = hostOf(url)
+  return host !== '' && ESP_TRACKING_DOMAINS.some(d => hostMatches(host, d))
+}
+
+function isPreviewPlaceholderUrl(url: string): boolean {
+  const host = hostOf(url)
+  return host !== '' && PREVIEW_PLACEHOLDER_HOSTS.some(d => hostMatches(host, d))
+}
+
+// Unresolved merge tags in a URL are already reported by checkMergeTags.
+function hasMergeToken(url: string): boolean {
+  return /\{\{|\{%|%7B%7B|%7B%25|\*\|/i.test(url)
+}
+
+// Host + path, no scheme/query/trailing slash/www — used to de-duplicate links
+// that differ only by tracking parameters.
+function urlKey(url: string): string {
+  try {
+    const u = new URL(url)
+    return (u.hostname.replace(/^www\./i, '') + u.pathname.replace(/\/+$/, '')).toLowerCase()
+  } catch {
+    return url.toLowerCase()
+  }
+}
+
+function shortenUrl(url: string, max = 60): string {
+  const bare = url.replace(/^https?:\/\//i, '').replace(/^www\./i, '')
+  return bare.length > max ? bare.substring(0, max - 1) + '…' : bare
+}
+
+// ---- 1. Placeholder detection ---------------------------------------------
+
+// Case-sensitive on purpose where noted: real URLs are almost always
+// lowercase, and a naive case-insensitive rule false-flags ordinary slugs.
+const PLACEHOLDER_URL_PATTERNS: RegExp[] = [
+  // ELFBAR-URL, BRAND_LINK, CTA-URL — upper-case token ending in URL/LINK
+  /[A-Z0-9]+(?:[-_][A-Z0-9]+)*[-_](?:URL|LINK)(?![A-Za-z0-9])/,
+  // TODO / TBD / FIXME as a standalone upper-case word
+  /(?<![A-Za-z])(?:TODO|TBD|FIXME)(?![A-Za-z])/,
+  /placeholder/i,
+  // your-url, insert-link, paste-website-here, url-here, link_here
+  /(?:your|insert|add|enter|paste)[-_ +]?(?:url|link|website)(?:[-_ +]?here)?/i,
+  /(?<![a-z])(?:url|link)[-_]here(?![a-z])/i,
+  // [brand-link], [URL] — square-bracket template slots
+  /\[[^\]\/]{1,40}\]/,
+  // https:// with nothing after it
+  /^https?:\/\/$/i,
+  // example domains
+  /(?:^|\/\/)(?:[^\/]*\.)?example\.(?:com|org|net)(?=[\/:?#]|$)/i,
+  // localhost / private addresses
+  /\/\/(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(?::\d+)?(?=[\/?#]|$)/i,
+]
+
+export function detectPlaceholderUrl(rawUrl: string): string | null {
+  if (isPreviewPlaceholderUrl(rawUrl)) return null
+
+  // The destination of an ESP tracking link is an encoded blob — scanning it
+  // for tokens only produces noise. Its redirect target is checked instead.
+  if (isEspTrackingUrl(rawUrl)) return null
+
+  let url = rawUrl
+  try {
+    url = decodeURIComponent(rawUrl)
+  } catch {
+    // keep the raw string
+  }
+
+  for (const re of PLACEHOLDER_URL_PATTERNS) {
+    const m = url.match(re)
+    if (m) return m[0].substring(0, 40)
+  }
+  return null
+}
+
+export function extractUrlsFromText(text: string): string[] {
+  const found = text.match(/https?:\/\/[^\s<>"'()\[\]]+/gi) ?? []
+  return [...new Set(found.map(u => u.replace(/[.,;:!?]+$/, '')))]
+}
+
+// Anchors whose href can never work from an inbox: empty, '#', javascript:,
+// or a relative path. Template tags are left alone (checkMergeTags reports them).
+export function findEmptyHrefs(html: string): string[] {
+  const bad: string[] = []
+  for (const m of stripHiddenDivs(html).matchAll(/<a\s[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    const href = (m[1] ?? m[2] ?? '').trim()
+    if (/^(https?:|mailto:|tel:|sms:)/i.test(href)) continue
+    if (hasMergeToken(href) || /^\[\[|^%%|^<%|^\$\{/.test(href)) continue
+    if (/^#[^\s]+/.test(href)) continue // in-page anchor
+    bad.push(href || '(empty)')
+  }
+  return [...new Set(bad)]
+}
+
+// Menu/nav builders (Beefree, Braze, Klaviyo) render a menu item that has no
+// URL as <span class="label"> inside the menu-links container, instead of an
+// <a>. Linked items are <a>. This finds the unlinked ones, e.g. Pet and Van.
+export function findUnlinkedMenuItems(html: string): string[] {
+  const items: string[] = []
+  for (const block of html.matchAll(/<div[^>]*class=["'][^"']*\bmenu-links\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi)) {
+    for (const span of block[1].matchAll(/<span[^>]*class=["'][^"']*\blabel\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi)) {
+      const text = decodeHtmlEntities(span[1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()
+      if (text) items.push(text)
+    }
+  }
+  return [...new Set(items)]
+}
+
+// ---- 2. Live status --------------------------------------------------------
+
+type ProbeError = 'timeout' | 'network' | 'blocked' | 'nxdomain' | 'lookup-failed' | 'redirects'
+
+interface ProbeResult {
+  finalUrl: string
+  status: number | null
+  error?: ProbeError
+}
+
+type LinkOutcome = 'ok' | 'broken' | 'error' | 'unverified'
+
+// Link checking fetches URLs taken from an email that someone else wrote, so it
+// must never be steered at our own infrastructure: no private/loopback/link-local
+// addresses, no internal hostnames, no unusual ports. Every redirect hop is
+// re-checked (redirects are followed manually for that reason).
+export function isPrivateAddress(addr: string): boolean {
+  const a = addr.toLowerCase().replace(/^\[|\]$/g, '')
+  if (a.includes(':')) {
+    if (a === '::' || a === '::1') return true
+    if (/^f[cd]/.test(a) || /^fe[89ab]/.test(a)) return true
+    if (a.startsWith('::ffff:')) return true
+    return false
+  }
+  const p = a.split('.').map(Number)
+  if (p.length !== 4 || p.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [o1, o2] = p
+  return (
+    o1 === 0 ||
+    o1 === 10 ||
+    o1 === 127 ||
+    (o1 === 169 && o2 === 254) ||
+    (o1 === 172 && o2 >= 16 && o2 <= 31) ||
+    (o1 === 192 && o2 === 168) ||
+    (o1 === 100 && o2 >= 64 && o2 <= 127) ||
+    (o1 === 198 && (o2 === 18 || o2 === 19)) ||
+    o1 >= 224
+  )
+}
+
+type HostGuard = 'ok' | 'blocked' | 'nxdomain' | 'lookup-failed'
+
+async function guardHost(u: URL, deps: LinkCheckDeps): Promise<HostGuard> {
+  if (u.port && u.port !== '80' && u.port !== '443') return 'blocked'
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!host) return 'blocked'
+  if (host === 'localhost' || /\.(localhost|local|internal|lan|corp|intranet|home\.arpa)$/.test(host)) return 'blocked'
+  if (isIP(host)) return isPrivateAddress(host) ? 'blocked' : 'ok'
+  if (!host.includes('.')) return 'blocked' // single-label names are internal
+
+  try {
+    const addresses = await deps.lookup(host)
+    if (addresses.length === 0) return 'nxdomain'
+    return addresses.some(a => isPrivateAddress(a.address)) ? 'blocked' : 'ok'
+  } catch (err) {
+    const code = (err as { code?: string }).code
+    return code === 'ENOTFOUND' || code === 'ENODATA' ? 'nxdomain' : 'lookup-failed'
+  }
+}
+
+async function followRedirects(startUrl: string, deps: LinkCheckDeps, signal: AbortSignal): Promise<ProbeResult> {
+  let current = startUrl
+  try {
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+      const parsed = new URL(current)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { finalUrl: current, status: null, error: 'blocked' }
       }
 
-      const { resolved, failed } = await resolveDestinationUrl(cta.url)
+      const guard = await guardHost(parsed, deps)
+      if (guard !== 'ok') return { finalUrl: current, status: null, error: guard }
 
-      if (failed || resolved === cta.url) {
-        return { label: cta.label, url: cta.url, unresolved: true }
+      const res = await deps.fetch(current, {
+        method: 'GET',
+        redirect: 'manual',
+        cache: 'no-store',
+        signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; SendClearedBot/1.0; +https://sendcleared.com)',
+          Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+        },
+      })
+      res.body?.cancel().catch(() => {})
+
+      const location = res.headers.get('location')
+      if (res.status >= 300 && res.status < 400 && location) {
+        current = new URL(location, current).href
+        continue
       }
+      return { finalUrl: current, status: res.status }
+    }
+    return { finalUrl: current, status: null, error: 'redirects' }
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === 'AbortError'
+    return { finalUrl: current, status: null, error: aborted ? 'timeout' : 'network' }
+  }
+}
 
-      return { label: cta.label, url: resolved, trackingUrl: cta.url }
+async function probeUrl(startUrl: string, deps: LinkCheckDeps, deadlineAt: number): Promise<ProbeResult> {
+  const remaining = deadlineAt - Date.now()
+  if (remaining <= 0) return { finalUrl: startUrl, status: null, error: 'timeout' }
+
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = new Promise<ProbeResult>(resolve => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve({ finalUrl: startUrl, status: null, error: 'timeout' })
+    }, Math.min(LINK_CHECK_TIMEOUT_MS, remaining))
+  })
+
+  try {
+    return await Promise.race([followRedirects(startUrl, deps, controller.signal), timedOut])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+// Statuses that mean "this site doesn't want automated requests" rather than
+// "this page is gone" — reported as not-verified, never as broken.
+const UNVERIFIABLE_STATUSES = new Set([401, 403, 405, 406, 429, 451, 999])
+
+function classifyProbe(probe: ProbeResult): { outcome: LinkOutcome; reason: string } {
+  if (probe.error === 'nxdomain') return { outcome: 'broken', reason: 'domain not found' }
+  if (probe.error === 'redirects') return { outcome: 'error', reason: 'too many redirects' }
+  if (probe.error || probe.status === null) {
+    return { outcome: 'unverified', reason: probe.error === 'timeout' ? 'timed out' : 'no response' }
+  }
+
+  // Still sitting on the ESP's tracker means we never reached the destination.
+  if (isEspTrackingUrl(probe.finalUrl)) return { outcome: 'unverified', reason: 'tracking link not followed' }
+
+  const s = probe.status
+  if (s >= 200 && s < 300) return { outcome: 'ok', reason: String(s) }
+  if (s === 404 || s === 410) return { outcome: 'broken', reason: `HTTP ${s}` }
+  if (UNVERIFIABLE_STATUSES.has(s) || (s >= 520 && s <= 530)) {
+    return { outcome: 'unverified', reason: `HTTP ${s}` }
+  }
+  if (s >= 300 && s < 400) return { outcome: 'unverified', reason: `HTTP ${s}` }
+  return { outcome: 'error', reason: `HTTP ${s}` }
+}
+
+// ---- 3. Redirect-to-homepage ----------------------------------------------
+
+function isHomepageRedirect(originalUrl: string, finalUrl: string): boolean {
+  try {
+    const a = new URL(originalUrl)
+    const b = new URL(finalUrl)
+    const strip = (h: string) => h.toLowerCase().replace(/^www\./, '')
+    if (strip(a.hostname) !== strip(b.hostname)) return false
+
+    const aPath = a.pathname.replace(/\/+$/, '')
+    const bPath = b.pathname.replace(/\/+$/, '')
+    if (aPath === '' || bPath !== '') return false
+    // '/', '/index.html', '/home' and bare locale prefixes ('/en', '/en-gb') legitimately land on the root.
+    if (/^\/(index\.(html?|php)|home)$/i.test(aPath)) return false
+    if (/^\/[a-z]{2}(-[a-z]{2})?$/i.test(aPath)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+// ---- Putting it together ---------------------------------------------------
+
+export interface CheckedCta {
+  label: string
+  url: string
+  trackingUrl?: string
+  unresolved?: boolean
+  // Added by the live check. Optional so older stored reports still match.
+  status?: number
+  linkProblem?: string
+}
+
+export interface LinkFinding {
+  label: string
+  url: string
+  detail?: string
+}
+
+export interface LinkReport {
+  total: number // links in the HTML (matches "N links found")
+  okCount: number // links fetched live that loaded fine
+  placeholders: LinkFinding[]
+  broken: LinkFinding[]
+  errors: LinkFinding[]
+  homeRedirects: LinkFinding[]
+  unverified: number
+  notChecked: number // beyond the per-email cap
+}
+
+async function runPool<T, R>(items: T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++
+      results[i] = await worker(items[i])
+    }
+  })
+  await Promise.all(lanes)
+  return results
+}
+
+export async function checkEmailLinks(
+  rawCtas: { label: string; url: string }[],
+  plainTextUrls: string[],
+  deps: LinkCheckDeps = defaultLinkDeps
+): Promise<{ ctas: CheckedCta[]; report: LinkReport }> {
+  const deadlineAt = Date.now() + LINK_CHECK_DEADLINE_MS
+
+  // "Domain not found" is only trustworthy if DNS itself is working. If a
+  // known-good domain also fails to resolve, the resolver is the problem, so a
+  // failed lookup is treated as "couldn't check" instead of "broken link".
+  const baseDeps = deps
+  let resolverHealthy: Promise<boolean> | null = null
+  const isResolverHealthy = () => {
+    resolverHealthy ??= baseDeps.lookup(RESOLVER_HEALTH_HOST).then(a => a.length > 0, () => false)
+    return resolverHealthy
+  }
+  const checkedDeps: LinkCheckDeps = {
+    fetch: baseDeps.fetch,
+    lookup: async hostname => {
+      try {
+        return await baseDeps.lookup(hostname)
+      } catch (err) {
+        const code = (err as { code?: string }).code
+        if ((code === 'ENOTFOUND' || code === 'ENODATA') && !(await isResolverHealthy())) {
+          throw Object.assign(new Error('DNS resolver unavailable'), { code: 'EAI_AGAIN' })
+        }
+        throw err
+      }
+    },
+  }
+
+  const report: LinkReport = {
+    total: rawCtas.length,
+    okCount: 0,
+    placeholders: [],
+    broken: [],
+    errors: [],
+    homeRedirects: [],
+    unverified: 0,
+    notChecked: Math.max(0, rawCtas.length - LINK_CHECK_MAX),
+  }
+
+  const shouldSkip = (url: string) => isPreviewPlaceholderUrl(url) || hasMergeToken(url)
+
+  // Placeholder candidates, in priority order: HTML links first (they have
+  // labels), then redirect destinations, then plain-text URLs.
+  const placeholderCandidates: { label: string; url: string }[] = []
+
+  const tally = (label: string, original: string, probe: ProbeResult, tracked: boolean) => {
+    const { outcome, reason } = classifyProbe(probe)
+    const shown = tracked && probe.finalUrl !== original ? probe.finalUrl : original
+    if (outcome === 'ok') {
+      report.okCount++
+      if (!tracked && isHomepageRedirect(original, probe.finalUrl)) {
+        report.homeRedirects.push({ label, url: original, detail: 'redirects to the homepage' })
+      }
+    } else if (outcome === 'broken') {
+      report.broken.push({ label, url: shown, detail: reason })
+    } else if (outcome === 'error') {
+      report.errors.push({ label, url: shown, detail: reason })
+    } else {
+      report.unverified++
+    }
+    return { outcome, reason }
+  }
+
+  // Phase 1: every link in the HTML.
+  const phase1 = rawCtas.slice(0, LINK_CHECK_MAX)
+  const probes = await runPool(phase1, LINK_CHECK_CONCURRENCY, cta =>
+    shouldSkip(cta.url) ? Promise.resolve(null) : probeUrl(cta.url, checkedDeps, deadlineAt)
+  )
+
+  const ctas: CheckedCta[] = rawCtas.map((cta, i) => {
+    const tracked = isEspTrackingUrl(cta.url)
+    const probe = i < phase1.length ? probes[i] : null
+
+    placeholderCandidates.push({ label: cta.label, url: cta.url })
+
+    if (!probe) {
+      return tracked ? { label: cta.label, url: cta.url, unresolved: true } : { label: cta.label, url: cta.url }
+    }
+
+    placeholderCandidates.push({ label: cta.label, url: probe.finalUrl })
+    const { outcome, reason } = tally(cta.label, cta.url, probe, tracked)
+
+    const out: CheckedCta = { label: cta.label, url: cta.url }
+    if (tracked) {
+      if (probe.error || probe.finalUrl === cta.url) out.unresolved = true
+      else {
+        out.url = probe.finalUrl
+        out.trackingUrl = cta.url
+      }
+    }
+    if (probe.status !== null) out.status = probe.status
+    if (outcome === 'broken' || outcome === 'error') out.linkProblem = reason
+    return out
+  })
+
+  // Phase 2: URLs that only appear in the plain-text part (or whose real
+  // destination wasn't reached above). Not added to the CTA list, so "N links
+  // found" and the dropdown stay identical.
+  const covered = new Set<string>()
+  for (const c of ctas) {
+    if (!isEspTrackingUrl(c.url)) covered.add(urlKey(c.url))
+    if (c.trackingUrl) covered.add(urlKey(c.url))
+  }
+  for (const p of probes) if (p) covered.add(urlKey(p.finalUrl))
+
+  const phase2: string[] = []
+  const queued = new Set<string>()
+  for (const url of plainTextUrls) {
+    placeholderCandidates.push({ label: PLAIN_TEXT_LABEL, url })
+    if (shouldSkip(url) || isEspTrackingUrl(url)) continue
+    const key = urlKey(url)
+    if (covered.has(key) || queued.has(key)) continue
+    queued.add(key)
+    phase2.push(url)
+  }
+
+  const room = Math.max(0, LINK_CHECK_MAX - phase1.length)
+  const plainProbes = await runPool(phase2.slice(0, room), LINK_CHECK_CONCURRENCY, url =>
+    probeUrl(url, checkedDeps, deadlineAt)
+  )
+  plainProbes.forEach((probe, i) => {
+    placeholderCandidates.push({ label: PLAIN_TEXT_LABEL, url: probe.finalUrl })
+    tally(PLAIN_TEXT_LABEL, phase2[i], probe, false)
+  })
+  report.notChecked += Math.max(0, phase2.length - room)
+
+  // Placeholders (offline). One finding per distinct URL.
+  const seenPlaceholder = new Set<string>()
+  for (const cand of placeholderCandidates) {
+    const token = detectPlaceholderUrl(cand.url)
+    if (!token) continue
+    const key = urlKey(cand.url)
+    if (seenPlaceholder.has(key)) continue
+    seenPlaceholder.add(key)
+    report.placeholders.push({ label: cand.label, url: cand.url, detail: token })
+  }
+
+  // A link already reported as a placeholder isn't reported a second time as broken.
+  report.broken = report.broken.filter(f => !seenPlaceholder.has(urlKey(f.url)))
+  report.errors = report.errors.filter(f => !seenPlaceholder.has(urlKey(f.url)))
+  report.homeRedirects = report.homeRedirects.filter(f => !seenPlaceholder.has(urlKey(f.url)))
+
+  return { ctas, report }
+}
+
+function describeFindings(findings: LinkFinding[], max = 3, withDetail = true): string {
+  const shown = findings.slice(0, max).map(f => {
+    const label = f.label && f.label !== PLAIN_TEXT_LABEL ? `'${f.label}' → ` : ''
+    const detail = withDetail && f.detail ? ` (${f.detail})` : ''
+    return `${label}${shortenUrl(f.url)}${detail}`
+  })
+  const more = findings.length > max ? `; +${findings.length - max} more` : ''
+  return shown.join('; ') + more
+}
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many)
+
+export function buildLinkIssues(
+  report: LinkReport,
+  extras: { unlinkedMenuItems: string[]; emptyHrefs: string[] }
+): Issue[] {
+  const issues: Issue[] = []
+  const { placeholders, broken, errors, homeRedirects } = report
+
+  if (placeholders.length > 0) {
+    const n = placeholders.length
+    issues.push({
+      severity: 'critical',
+      text: `${n} ${plural(n, 'link contains', 'links contain')} placeholder text and ${plural(n, 'looks', 'look')} unfinished: ${describeFindings(placeholders, 3, false)}. Replace before sending.`,
     })
-  )
+  }
+  if (broken.length > 0) {
+    const n = broken.length
+    issues.push({
+      severity: 'critical',
+      text: `${n} ${plural(n, 'link leads', 'links lead')} to a page or domain that doesn't exist: ${describeFindings(broken)}.`,
+    })
+  }
+  if (errors.length > 0) {
+    const n = errors.length
+    issues.push({
+      severity: 'warning',
+      text: `${n} ${plural(n, 'link returned', 'links returned')} an error when checked: ${describeFindings(errors)}. This can be a temporary fault — re-test before sending.`,
+    })
+  }
+  if (homeRedirects.length > 0) {
+    const n = homeRedirects.length
+    issues.push({
+      severity: 'warning',
+      text: `${n} ${plural(n, 'link redirects', 'links redirect')} to the site homepage instead of the page it points to — the page may have been removed: ${describeFindings(homeRedirects)}.`,
+    })
+  }
+  if (extras.emptyHrefs.length > 0) {
+    const n = extras.emptyHrefs.length
+    issues.push({
+      severity: 'warning',
+      text: `${n} ${plural(n, 'link has', 'links have')} an empty, '#' or relative address and won't work from an inbox: ${extras.emptyHrefs.slice(0, 3).map(h => `'${h.substring(0, 40)}'`).join(', ')}.`,
+    })
+  }
+  if (extras.unlinkedMenuItems.length > 0) {
+    issues.push({
+      severity: 'warning',
+      text: `Menu ${plural(extras.unlinkedMenuItems.length, 'item has', 'items have')} no link: ${extras.unlinkedMenuItems.slice(0, 6).join(', ')}. Add a URL or remove ${plural(extras.unlinkedMenuItems.length, 'it', 'them')}.`,
+    })
+  }
+  if (report.unverified > 0) {
+    const n = report.unverified
+    issues.push({
+      severity: 'info',
+      text: `${n} ${plural(n, 'link', 'links')} couldn't be checked live (the site blocked automated checks or didn't respond in time) — open ${plural(n, 'it', 'them')} manually.`,
+    })
+  }
+  if (report.notChecked > 0) {
+    issues.push({
+      severity: 'info',
+      text: `Live link checks covered the first ${LINK_CHECK_MAX} links; ${report.notChecked} more were not checked.`,
+    })
+  }
 
-  return results.map((r, i) =>
-    r.status === 'fulfilled' ? r.value : { label: ctas[i].label, url: ctas[i].url, unresolved: true }
-  )
+  const hasProblem = issues.some(i => i.severity === 'critical' || i.severity === 'warning')
+  if (!hasProblem && report.okCount > 0) {
+    issues.push({
+      severity: 'pass',
+      text: `${report.okCount} ${plural(report.okCount, 'link', 'links')} checked live — no broken pages, placeholders or homepage redirects found.`,
+    })
+  }
+  return issues
 }
 
 function isTrackingPixel(imgTag: string): boolean {
@@ -760,6 +1321,7 @@ function buildDeterministicSections(params: {
   duplicateWords: string[]
   utmCheck: { missing: number; total: number; espTracked: boolean }
   htmlLinksCount: number
+  linkIssues: Issue[]
   altTexts: AltTextResult
   unlinkedTiles: { count: number; srcs: string[] }
   decodedPlain: string
@@ -772,7 +1334,7 @@ function buildDeterministicSections(params: {
   fromDomain: string
 }): Record<SectionName, Issue[]> {
   const {
-    mergeTags, duplicateWords, utmCheck, htmlLinksCount,
+    mergeTags, duplicateWords, utmCheck, htmlLinksCount, linkIssues,
     altTexts, unlinkedTiles, decodedPlain, decodedHtml, preheader, collapsedCount,
     subject, visibleText, headers, fromDomain,
   } = params
@@ -804,6 +1366,7 @@ function buildDeterministicSections(params: {
       htmlLinksCount > 0
         ? { severity: 'pass', text: `${htmlLinksCount} links found.` }
         : { severity: 'warning', text: 'No links detected.' },
+      ...linkIssues,
       ...(unlinkedTiles.count > 0
         ? [{
             severity: 'info',
@@ -881,7 +1444,11 @@ export async function runQA(email: {
   // Single extraction pass — used for BOTH the summary count and the CTAs dropdown
   const rawCtas = extractCtasFromHtml(decodedHtml)
   const htmlLinks = rawCtas.map(c => c.url)
-  const ctas = await resolveAllCtas(rawCtas)
+  const { ctas, report: linkReport } = await checkEmailLinks(rawCtas, extractUrlsFromText(decodedPlain))
+  const linkIssues = buildLinkIssues(linkReport, {
+    unlinkedMenuItems: findUnlinkedMenuItems(decodedHtml),
+    emptyHrefs: findEmptyHrefs(decodedHtml),
+  })
 
   const rawTextContent = extractTextFromHtml(decodedHtml)
   const altTexts = extractAltTexts(decodedHtml)
@@ -900,6 +1467,7 @@ export async function runQA(email: {
     duplicateWords,
     utmCheck,
     htmlLinksCount: htmlLinks.length,
+    linkIssues,
     altTexts,
     unlinkedTiles,
     decodedPlain,
@@ -944,7 +1512,7 @@ export async function runQA(email: {
 Your job is narrow: everything deterministic has ALREADY been checked and categorised (see ALREADY HANDLED below). You are only being asked for:
 1. A 2-3 sentence overall summary of the email's readiness, in plain prose, using single quotes only — never double quotes inside strings. You may cite the exact figures given to you above; never invent or estimate a figure you were not given. Every item in the ALREADY HANDLED list carries its final severity in capitals. When the summary mentions an item, describe it at exactly that severity: use the word 'critical' ONLY for items marked CRITICAL, call WARNING items 'warnings' or 'worth fixing', and treat INFO items as minor notes. Never escalate or soften a severity, and never describe an item as an accessibility, spam or deliverability risk unless it is listed under that section.
 2. Any GENUINELY SUBJECTIVE additional findings, one array per section, that a deterministic check cannot make — specifically:
-   - "Content & copy": typos, misspellings, missing words, and grammatical errors found by proofreading the email text below, word by word, like a professional proofreader. Quote the exact error. Do NOT report: repeated words that sit in separate parts of the email (e.g. a button label followed by a product name — the text below joins separate blocks with a space), brand or product names, intentional styling or all-caps button labels, numbers, URLs, or anything that looks like code or template syntax. If none found, return an empty array — do not report a "pass" here, that's added automatically.
+   - "Content & copy": typos, misspellings, missing words, and grammatical errors found by proofreading the email text below, word by word, like a professional proofreader. Quote the exact error. Do NOT report: spacing, missing spaces or punctuation around navigation separators such as '|', '•' or '/' (the text below is extracted from HTML, so spacing between menu items is not reliable); repeated words that sit in separate parts of the email (e.g. a button label followed by a product name — the text below joins separate blocks with a space), brand or product names, intentional styling or all-caps button labels, numbers, URLs, or anything that looks like code or template syntax. If none found, return an empty array — do not report a "pass" here, that's added automatically.
    - "Links & tracking": e.g. link labels or destinations that look suspicious or misleading. Empty array if nothing to add.
    - "Accessibility": e.g. a suggestion (severity "info" only — see RULES) to check CTA button colour contrast. Empty array if nothing to add.
    - "Spam signals": subjective wording or tone risk NOT already covered in the ALREADY HANDLED list (capitals, punctuation, fake prefixes and common spam phrases are already checked in code) — e.g. misleading urgency or deceptive claims. Empty array if nothing to add.

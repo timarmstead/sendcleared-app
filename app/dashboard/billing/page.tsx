@@ -44,8 +44,8 @@ const PLANS = [
       { text: 'White-label approval page', included: false },
     ],
     note: '14-day free trial included',
-    buttonStyle: 'primary' as const,
-    popular: true,
+    buttonStyle: 'blue' as const,
+    popular: false,
   },
   {
     id: 'agency',
@@ -63,8 +63,8 @@ const PLANS = [
       { text: '5 team seats included', included: true },
     ],
     note: '14-day free trial included',
-    buttonStyle: 'blue' as const,
-    popular: false,
+    buttonStyle: 'primary' as const,
+    popular: true,
   },
   {
     id: 'studio',
@@ -232,7 +232,7 @@ export default function BillingPage() {
                     letterSpacing: '.04em',
                     textTransform: 'uppercase',
                   }}>
-                    Most popular
+                    Recommended
                   </div>
                 )}
 

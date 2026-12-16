@@ -22,6 +22,11 @@ type Campaign = {
   received_at: string
 }
 
+type Brand = {
+  name: string | null
+  logo_url: string | null
+}
+
 type Report = {
   score: number
   summary: string
@@ -41,6 +46,7 @@ export default function ApprovalPage() {
   const [approval, setApproval] = useState<Approval | null>(null)
   const [campaign, setCampaign] = useState<Campaign | null>(null)
   const [report, setReport] = useState<Report | null>(null)
+  const [brand, setBrand] = useState<Brand | null>(null)
 
   const [name, setName] = useState('')
   const [view, setView] = useState<'desktop' | 'mobile'>('desktop')
@@ -64,6 +70,7 @@ export default function ApprovalPage() {
       setApproval(data.approval)
       setCampaign(data.campaign)
       setReport(data.report)
+      setBrand(data.brand ?? null)
     } catch {
       setNotFound(true)
     } finally {
@@ -129,6 +136,35 @@ export default function ApprovalPage() {
   }
 
   function TopBar() {
+    // White-labelled (Agency / Studio): neutral header with the agency's own logo and/or name.
+    if (brand && (brand.logo_url || brand.name)) {
+      return (
+        <div style={{
+          background: '#fff',
+          borderBottom: '1px solid rgba(0,0,0,0.09)',
+          padding: '0 2rem',
+          height: '64px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '12px',
+        }}>
+          {brand.logo_url && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={brand.logo_url}
+              alt={brand.name || 'Logo'}
+              style={{ maxHeight: '44px', maxWidth: '240px', width: 'auto', objectFit: 'contain' }}
+            />
+          )}
+          {/* Most logos already contain the agency name, so the name is only shown as text when there is no logo */}
+          {!brand.logo_url && brand.name && (
+            <span style={{ fontSize: '18px', fontWeight: 700, color: '#0f1117' }}>{brand.name}</span>
+          )}
+        </div>
+      )
+    }
+
     return (
       <div style={{
         background: '#f26600',

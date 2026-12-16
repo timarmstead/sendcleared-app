@@ -1,13 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase-server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
-
-const SEAT_LIMITS: Record<string, number> = {
-  free: 1,
-  freelancer: 1,
-  agency: 3,
-  studio: 10,
-}
+import { getSeatLimit } from '@/lib/plans'
 
 export async function GET(request: NextRequest) {
   const supabase = await createClient()
@@ -58,7 +52,7 @@ export async function GET(request: NextRequest) {
     .maybeSingle()
 
   const plan = subscription?.status === 'active' ? subscription.plan : 'free'
-  const seatLimit = SEAT_LIMITS[plan] ?? 1
+  const seatLimit = getSeatLimit(plan)
 
   let pendingInvites: any[] = []
   if (membership.role === 'owner') {

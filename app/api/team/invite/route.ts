@@ -1,14 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase-server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
+import { getSeatLimit } from '@/lib/plans'
 import { resend } from '@/lib/resend'
-
-const SEAT_LIMITS: Record<string, number> = {
-  free: 1,
-  freelancer: 1,
-  agency: 3,
-  studio: 10,
-}
 
 function generateToken(length = 32) {
   const chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
@@ -54,7 +48,7 @@ export async function POST(request: NextRequest) {
     .maybeSingle()
 
   const plan = subscription?.status === 'active' ? subscription.plan : 'free'
-  const seatLimit = SEAT_LIMITS[plan] ?? 1
+  const seatLimit = getSeatLimit(plan)
 
   const { count: memberCount } = await supabaseAdmin
     .from('team_members')
